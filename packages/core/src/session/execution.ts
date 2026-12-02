@@ -153,7 +153,7 @@ export const layer = Layer.effect(
               releaseOnCommit(sessionID),
             )
           }),
-          reason === "shutdown",
+          reason !== "user",
         ),
     })
 
