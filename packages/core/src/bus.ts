@@ -5,6 +5,7 @@ import { Event } from "@opencode/schema/event"
 import type { EventLog } from "@opencode/schema/event-log"
 import { and, asc, eq, gt, lte, sql } from "drizzle-orm"
 import { Database } from "./database/database.js"
+import { StorageRetry } from "./database/storage-retry.js"
 import { EventSequenceTable, EventTable } from "./event/sql.js"
 import type { Location } from "@opencode/schema/location"
 import { KeyedMutex } from "./effect/keyed-mutex.js"
@@ -311,10 +312,11 @@ export function configured(options?: Options) {
               )
             }
             const list = projectors.get(versionedType(definition.type, durable.version)) ?? []
-            return yield* Effect.uninterruptible(
+            // A failed immediate BEGIN commits nothing, so a transient lock conflict can rerun the whole transaction.
+            return yield* Effect.uninterruptibleMask((restore) =>
               Effect.gen(function* () {
-                const committed = yield* db
-                  .transaction(
+                const committed = yield* restore(
+                  db.transaction(
                     () =>
                       Effect.gen(function* () {
                         const row = yield* db
@@ -432,8 +434,8 @@ export function configured(options?: Options) {
                         return { aggregateID, seq, event: committed, route }
                       }),
                     { behavior: "immediate" },
-                  )
-                  .pipe(Effect.orDie)
+                  ).pipe(Effect.orDie, StorageRetry.retry()),
+                )
                 if (committed) {
                   committed.route()
                   yield* Effect.forEach(
@@ -556,8 +558,9 @@ export function configured(options?: Options) {
               )
             }
             return yield* durableLocks.withLock(aggregateID)(
-              Effect.uninterruptible(
+              Effect.uninterruptibleMask((restore) =>
                 Effect.gen(function* () {
+                  // Retry only the durable transaction; notifications still happen once after its single commit.
                   const committed = yield* db
                     .transaction(
                       () =>
@@ -633,7 +636,7 @@ export function configured(options?: Options) {
                         }),
                       { behavior: "immediate" },
                     )
-                    .pipe(Effect.orDie)
+                    .pipe(Effect.orDie, Effect.uninterruptible, StorageRetry.retry(), restore)
                   committed.route()
                   yield* Effect.forEach(
                     pubsub.durable.get(aggregateID) ?? [],
@@ -683,6 +686,7 @@ export function configured(options?: Options) {
         }
 
         function remove(aggregateID: string) {
+          // Deletion is idempotent, so a lock conflict can rerun the whole cleanup before Session.remove returns.
           return db
             .transaction(() =>
               Effect.gen(function* () {
@@ -691,6 +695,7 @@ export function configured(options?: Options) {
               }),
             )
             .pipe(
+              StorageRetry.retry(),
               Effect.tap(() => Effect.sync(() => sessions.delete(aggregateID as SessionID))),
               Effect.orDie,
             )

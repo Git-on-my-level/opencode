@@ -22,9 +22,10 @@ import { SessionMessage } from "@opencode/core/session/message"
 import { SessionRunner } from "@opencode/core/session/runner/index"
 import { SessionInboxTable, SessionTable } from "@opencode/core/session/sql"
 import { SessionStore } from "@opencode/core/session/store"
-import { Cause, Context, Deferred, Effect, Exit, Fiber, Layer, LayerMap, Scope } from "effect"
+import { Cause, Context, Deferred, Effect, Exit, Fiber, Layer, LayerMap, Option, Scope, Stream } from "effect"
 import { eq } from "drizzle-orm"
 import { testEffect } from "./lib/effect"
+import { StorageFault } from "./lib/storage-fault"
 
 const it = testEffect(
   AppNodeBuilder.build(
@@ -1267,6 +1268,74 @@ describe("SessionExecution interrupt continuation", () => {
 
       // The queued prompt is next in line; the compaction behind it waits its turn.
       expect(drains).toEqual([])
+    }),
+  )
+})
+
+const lockedDisk = StorageFault.make()
+const itLockedDatabase = testEffect(
+  AppNodeBuilder.build(
+    LayerNode.group([Database.node, Bus.node, SessionStore.node, SessionInbox.node, Job.node, KV.node, Session.node]),
+    [Database.node.replace(lockedDisk.node)],
+  ),
+)
+
+const failOnLockedDatabase = lockedDisk.lock.pipe(Effect.andThen(lockedDisk.die))
+
+describe("SessionExecution during SQLite lock contention", () => {
+  itLockedDatabase.effect("a failed turn records its terminal once a competing writer finishes", () =>
+    Effect.gen(function* () {
+      const database = yield* Database.Service
+      const bus = yield* Bus.Service
+      const store = yield* SessionStore.Service
+      const sessionID = Session.ID.make("ses_locked_turn")
+      yield* seedSessions(database, [sessionID])
+      const failed = yield* bus
+        .subscribe(SessionEvent.Execution.Failed)
+        .pipe(Stream.runHead, Effect.forkScoped({ startImmediately: true }))
+
+      const scope = yield* Scope.make()
+      yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void))
+      const context = yield* buildExecution(scope, () => failOnLockedDatabase)
+      const execution = Context.get(context, SessionExecution.Service)
+      const turn = yield* execution.resume(sessionID).pipe(Effect.exit, Effect.forkScoped)
+
+      // Past one write's retry window: the outcome stays active and claimed rather than dropping its terminal.
+      yield* StorageFault.elapse(120_000)
+      expect(yield* execution.isActive(sessionID)).toBe(true)
+      expect((yield* claims(database))[sessionID]).toBe(true)
+
+      yield* lockedDisk.free
+      yield* StorageFault.elapse(15_000)
+      expect(Exit.isFailure(yield* Fiber.join(turn))).toBe(true)
+      yield* execution.awaitIdle(sessionID)
+      expect((yield* claims(database))[sessionID]).toBe(false)
+      expect((yield* store.get(sessionID))?.outcome).toBe("failed")
+      expect(Option.getOrUndefined(yield* Fiber.join(failed))?.data.error).toEqual({
+        type: "unknown",
+        message: "Failed to execute statement",
+      })
+    }),
+  )
+
+  itLockedDatabase.effect("shutdown stops terminal retries and preserves the claim for restart", () =>
+    Effect.gen(function* () {
+      const database = yield* Database.Service
+      const sessionID = Session.ID.make("ses_locked_shutdown")
+      yield* seedSessions(database, [sessionID])
+      const scope = yield* Scope.make()
+      const context = yield* buildExecution(scope, () => failOnLockedDatabase)
+      const execution = Context.get(context, SessionExecution.Service)
+      yield* execution.resume(sessionID).pipe(Effect.exit, Effect.forkScoped)
+      // Close during the initial 30-second retry phase, not only the longer settlement fallback.
+      yield* StorageFault.elapse(5_000)
+      expect(yield* execution.isActive(sessionID)).toBe(true)
+
+      const closing = yield* Scope.close(scope, Exit.void).pipe(Effect.forkScoped)
+      yield* StorageFault.elapse(1_000)
+      expect(closing.pollUnsafe()).toBeDefined()
+      yield* lockedDisk.free
+      expect((yield* claims(database))[sessionID]).toBe(true)
     }),
   )
 })
