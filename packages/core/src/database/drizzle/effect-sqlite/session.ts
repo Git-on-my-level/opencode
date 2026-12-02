@@ -9,6 +9,7 @@ import type { EffectCacheShape } from "drizzle-orm/cache/core/cache-effect"
 import type { WithCacheConfig } from "drizzle-orm/cache/core/types"
 import type { EffectDrizzleQueryError } from "drizzle-orm/effect-core/errors"
 import type { EffectLoggerShape } from "drizzle-orm/effect-core/logger"
+import { StorageRetry } from "../../storage-retry.js"
 import type { QueryEffectHKTBase } from "drizzle-orm/effect-core/query-effect"
 import { entityKind } from "drizzle-orm/entity"
 import type { AnyRelations } from "drizzle-orm/relations"
@@ -120,13 +121,19 @@ export class EffectSQLiteSession<TRelations extends AnyRelations> extends SQLite
 
   private execute(query: Query, params: unknown[], method: SQLiteExecuteMethod | "values") {
     const statement = this.client.unsafe(query.sql, params)
-    if (method === "values") return statement.values.pipe(Effect.withTracerEnabled(false))
+    const retry = <A>(effect: Effect.Effect<A, SqlError>) =>
+      Effect.withFiber<A, SqlError>((fiber) =>
+        Context.getOption(fiber.context, this.client.transactionService)._tag === "Some"
+          ? effect
+          : effect.pipe(StorageRetry.retry()),
+      )
+    if (method === "values") return retry(statement.values).pipe(Effect.withTracerEnabled(false))
     if (method === "get")
-      return statement.withoutTransform.pipe(
+      return retry(statement.withoutTransform).pipe(
         Effect.map((rows) => rows[0]),
         Effect.withTracerEnabled(false),
       )
-    return statement.withoutTransform.pipe(Effect.withTracerEnabled(false))
+    return retry(statement.withoutTransform).pipe(Effect.withTracerEnabled(false))
   }
 
   private isInTransaction() {

@@ -33,7 +33,12 @@ export function make() {
         <A>(read: (statement: ReturnType<Native["query"]>, params: SQLQueryBindings[]) => A) =>
         (query: string, params: ReadonlyArray<unknown> = []) =>
           Effect.withFiber<A, SqlError>((fiber) => {
-            if (state.locked && /^\s*begin\s+immediate\b/i.test(query)) return fail()
+            if (
+              state.locked &&
+              (/^\s*begin\s+immediate\b/i.test(query) ||
+                (!native.inTransaction && /^\s*(insert|update|delete|replace)\b/i.test(query)))
+            )
+              return fail()
             const statement = native.query(query)
             // @ts-ignore bun-types is missing the safeIntegers method
             statement.safeIntegers(Context.get(fiber.context, SqlClient.SafeIntegers))

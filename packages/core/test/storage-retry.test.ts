@@ -86,6 +86,23 @@ describe("StorageRetry", () => {
     }),
   )
 
+  it.effect("an autocommit statement waits out a competing write lock", () =>
+    Effect.gen(function* () {
+      const { db } = yield* Database.Service
+      yield* db.run("CREATE TABLE autocommit_probe (value TEXT NOT NULL)")
+      yield* disk.lock
+      const writing = yield* db.run("INSERT INTO autocommit_probe (value) VALUES ('kept once')").pipe(Effect.forkScoped)
+
+      yield* StorageFault.elapse(10_000)
+      expect(writing.pollUnsafe()).toBeUndefined()
+      expect(yield* db.all("SELECT value FROM autocommit_probe")).toEqual([])
+      yield* disk.free
+      yield* StorageFault.elapse(3_000)
+      yield* Fiber.join(writing)
+      expect(yield* db.all("SELECT value FROM autocommit_probe")).toEqual([{ value: "kept once" }])
+    }),
+  )
+
   it.effect("a lock that outlasts the retry window fails without committing an event", () =>
     Effect.gen(function* () {
       const bus = yield* Bus.Service
