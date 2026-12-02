@@ -60,12 +60,15 @@ export const layer = Layer.effect(
     const bus = yield* Bus.Service
     const jobs = yield* Job.Service
     const db = (yield* Database.Service).db
-    // A dropped terminal would strand the execution claim. Retry lock conflicts interruptibly;
-    // shutdown still exits promptly and preserves that claim for restart recovery.
-    const reportLifecycle = <A>(sessionID: SessionSchema.ID, effect: Effect.Effect<A>) =>
-      Effect.interruptible(effect).pipe(
+    // A dropped terminal would strand the execution claim. Only shutdown may interrupt a retry;
+    // user interruptions still finish their terminal write and release claims/cancel jobs.
+    const reportLifecycle = <A>(sessionID: SessionSchema.ID, effect: Effect.Effect<A>, shutdown = false) => {
+      const initial = shutdown ? Effect.interruptible(effect) : effect
+      return initial.pipe(
         Effect.catchCauseIf(StorageRetry.isTransient, () =>
-          Effect.interruptible(effect.pipe(StorageRetry.retry(StorageRetry.settlement))),
+          shutdown
+            ? Effect.interruptible(effect.pipe(StorageRetry.retry(StorageRetry.settlement)))
+            : effect.pipe(StorageRetry.retry(StorageRetry.settlement)),
         ),
         Effect.tapCause((cause) =>
           Cause.hasInterruptsOnly(cause)
@@ -76,6 +79,7 @@ export const layer = Layer.effect(
         ),
         Effect.asVoid,
       )
+    }
     // Write-ahead claim: starting records the durable intent that a turn is in flight, in the same
     // transaction as the started event. Terminals release it — except shutdown interruption, which
     // preserves the claim so the next server start resumes the turn. A claim that survives with no
@@ -117,6 +121,7 @@ export const layer = Layer.effect(
         reportLifecycle(
           sessionID,
           bus.publish(SessionEvent.Execution.Started, { sessionID }, claimOnCommit(sessionID)),
+          true,
         ),
       drain: (sessionID, force, promotable) => drain(sessionID, force, undefined, promotable),
       // One terminal observation per busy period, covering every coalesced drain.
@@ -148,6 +153,7 @@ export const layer = Layer.effect(
               releaseOnCommit(sessionID),
             )
           }),
+          reason === "shutdown",
         ),
     })
 
