@@ -36,6 +36,7 @@ export function make() {
             if (
               state.locked &&
               (/^\s*begin\s+immediate\b/i.test(query) ||
+                /^\s*commit\b/i.test(query) ||
                 (!native.inTransaction && /^\s*(insert|update|delete|replace)\b/i.test(query)))
             )
               return fail()

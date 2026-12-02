@@ -103,6 +103,25 @@ describe("StorageRetry", () => {
     }),
   )
 
+  it.effect("remove waits out a competing writer before deleting an aggregate's events", () =>
+    Effect.gen(function* () {
+      const bus = yield* Bus.Service
+      yield* bus.publish(Noted, { id: "agg_remove", text: "kept" })
+      yield* disk.lock
+      const removing = yield* bus.remove("agg_remove").pipe(Effect.forkScoped)
+
+      yield* StorageFault.elapse(10_000)
+      expect(removing.pollUnsafe()).toBeUndefined()
+      expect((yield* stored("agg_remove")).map((row) => row.seq)).toEqual([0])
+      expect(yield* disk.failures).toBeGreaterThan(2)
+
+      yield* disk.free
+      yield* StorageFault.elapse(3_000)
+      yield* Fiber.join(removing)
+      expect(yield* stored("agg_remove")).toEqual([])
+    }),
+  )
+
   it.effect("a lock that outlasts the retry window fails without committing an event", () =>
     Effect.gen(function* () {
       const bus = yield* Bus.Service

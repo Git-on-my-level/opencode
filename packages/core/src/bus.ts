@@ -686,6 +686,7 @@ export function configured(options?: Options) {
         }
 
         function remove(aggregateID: string) {
+          // Deletion is idempotent, so a lock conflict can rerun the whole cleanup before Session.remove returns.
           return db
             .transaction(() =>
               Effect.gen(function* () {
@@ -694,6 +695,7 @@ export function configured(options?: Options) {
               }),
             )
             .pipe(
+              StorageRetry.retry(),
               Effect.tap(() => Effect.sync(() => sessions.delete(aggregateID as SessionID))),
               Effect.orDie,
             )
