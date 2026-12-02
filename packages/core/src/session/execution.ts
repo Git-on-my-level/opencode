@@ -3,6 +3,7 @@ export * as SessionExecution from "./execution.js"
 import { Cause, Context, Effect, Exit, Layer } from "effect"
 import { Bus } from "../bus.js"
 import { Database } from "../database/database.js"
+import { StorageRetry } from "../database/storage-retry.js"
 import { Job } from "../job.js"
 import { Instance } from "../instance/service.js"
 import { makeGlobalNode } from "@opencode/util/effect/app-node"
@@ -59,8 +60,13 @@ export const layer = Layer.effect(
     const bus = yield* Bus.Service
     const jobs = yield* Job.Service
     const db = (yield* Database.Service).db
+    // A dropped terminal would strand the execution claim. Retry lock conflicts interruptibly;
+    // shutdown still exits promptly and preserves that claim for restart recovery.
     const reportLifecycle = <A>(sessionID: SessionSchema.ID, effect: Effect.Effect<A>) =>
       effect.pipe(
+        Effect.catchCauseIf(StorageRetry.isTransient, () =>
+          Effect.interruptible(effect.pipe(StorageRetry.retry(StorageRetry.settlement))),
+        ),
         Effect.tapCause((cause) =>
           Cause.hasInterruptsOnly(cause)
             ? Effect.void
