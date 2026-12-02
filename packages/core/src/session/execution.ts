@@ -63,7 +63,7 @@ export const layer = Layer.effect(
     // A dropped terminal would strand the execution claim. Retry lock conflicts interruptibly;
     // shutdown still exits promptly and preserves that claim for restart recovery.
     const reportLifecycle = <A>(sessionID: SessionSchema.ID, effect: Effect.Effect<A>) =>
-      effect.pipe(
+      Effect.interruptible(effect).pipe(
         Effect.catchCauseIf(StorageRetry.isTransient, () =>
           Effect.interruptible(effect.pipe(StorageRetry.retry(StorageRetry.settlement))),
         ),

@@ -313,10 +313,10 @@ export function configured(options?: Options) {
             }
             const list = projectors.get(versionedType(definition.type, durable.version)) ?? []
             // A failed immediate BEGIN commits nothing, so a transient lock conflict can rerun the whole transaction.
-            return yield* Effect.uninterruptible(
+            return yield* Effect.uninterruptibleMask((restore) =>
               Effect.gen(function* () {
-                const committed = yield* db
-                  .transaction(
+                const committed = yield* restore(
+                  db.transaction(
                     () =>
                       Effect.gen(function* () {
                         const row = yield* db
@@ -434,8 +434,8 @@ export function configured(options?: Options) {
                         return { aggregateID, seq, event: committed, route }
                       }),
                     { behavior: "immediate" },
-                  )
-                  .pipe(Effect.orDie)
+                  ).pipe(Effect.orDie, StorageRetry.retry()),
+                )
                 if (committed) {
                   committed.route()
                   yield* Effect.forEach(
@@ -446,7 +446,7 @@ export function configured(options?: Options) {
                 }
                 return committed
               }),
-            ).pipe(StorageRetry.retry())
+            )
           })
         }
 

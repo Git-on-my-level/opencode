@@ -72,6 +72,7 @@ export function make() {
       })
       return yield* SqlClient.make({
         acquirer: semaphore.withPermits(1)(Effect.succeed(connection)),
+        driver: "sqlite-bun",
         compiler: Statement.makeCompilerSqlite(),
         transactionAcquirer,
         spanAttributes: [["db.system.name", "sqlite"]],

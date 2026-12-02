@@ -1327,7 +1327,8 @@ describe("SessionExecution during SQLite lock contention", () => {
       const context = yield* buildExecution(scope, () => failOnLockedDatabase)
       const execution = Context.get(context, SessionExecution.Service)
       yield* execution.resume(sessionID).pipe(Effect.exit, Effect.forkScoped)
-      yield* StorageFault.elapse(60_000)
+      // Close during the initial 30-second retry phase, not only the longer settlement fallback.
+      yield* StorageFault.elapse(5_000)
       expect(yield* execution.isActive(sessionID)).toBe(true)
 
       const closing = yield* Scope.close(scope, Exit.void).pipe(Effect.forkScoped)
